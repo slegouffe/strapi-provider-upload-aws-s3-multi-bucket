@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { getOr } from 'lodash/fp';
 import { S3Client, DeleteObjectCommand, GetObjectCommand, ObjectCannedACL } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
@@ -40,6 +41,14 @@ var index = {
         });
         const s3Client = new S3Client(config);
         const filePrefix = rootPath ? `${rootPath.replace(/\/+$/, '')}/` : '';
+        // Le provider est un singleton partagé par toutes les requêtes. Le bucket et l'ACL
+        // choisis par `setOptions` sont donc rangés dans le contexte asynchrone de l'appelant
+        // (requête HTTP, tâche cron…) et non dans `config` : une requête qui passe en privé
+        // ne peut plus faire partir en privé les fichiers d'une autre requête en cours,
+        // et rien ne reste « collé » pour les envois suivants (ex. médiathèque de l'admin).
+        const targetStorage = new AsyncLocalStorage();
+        const currentBucket = ()=>targetStorage.getStore()?.bucket || config.params.Bucket;
+        const currentAcl = ()=>targetStorage.getStore()?.acl || config.params.ACL;
         const getFileKey = (file)=>{
             const path = file.path ? `${file.path}/` : '';
             return `${filePrefix}${path}${file.hash}${file.ext}`;
@@ -50,10 +59,10 @@ var index = {
                 const uploadObj = new Upload({
                     client: s3Client,
                     params: {
-                        Bucket: config.params.CustomBucket || config.params.Bucket,
+                        Bucket: currentBucket(),
                         Key: fileKey,
                         Body: file.stream || Buffer.from(file.buffer, 'binary'),
-                        ACL: config.params.CustomACL || config.params.ACL,
+                        ACL: currentAcl(),
                         ContentType: file.mime,
                         ...customParams
                     }
@@ -75,7 +84,7 @@ var index = {
             },
             async getSignedUrl (file, customParams) {
                 // Do not sign the url if it does not come from the same bucket.
-                const bucket = config.params.CustomBucket || config.params.Bucket;
+                const bucket = currentBucket();
                 if (!isUrlFromBucket(file.url, bucket, baseUrl)) {
                     return {
                         url: file.url
@@ -84,7 +93,7 @@ var index = {
                 const fileKey = getFileKey(file);
                 const url = await getSignedUrl(// @ts-expect-error - TODO fix client type
                 s3Client, new GetObjectCommand({
-                    Bucket: config.params.CustomBucket || config.params.Bucket,
+                    Bucket: bucket,
                     Key: fileKey,
                     ...customParams
                 }), {
@@ -105,17 +114,21 @@ var index = {
             },
             delete (file, customParams = {}) {
                 const command = new DeleteObjectCommand({
-                    Bucket: config.params.CustomBucket || config.params.Bucket,
+                    Bucket: currentBucket(),
                     Key: getFileKey(file),
                     ...customParams
                 });
                 return s3Client.send(command);
             },
-            setOptions (bucket, acl) {
-                config.params.CustomBucket = bucket;
-                if (acl) {
-                    config.params.CustomACL = acl;
-                }
+            /**
+       * Choisit le bucket et l'ACL pour la suite de l'opération en cours (même requête,
+       * même tâche), sans toucher aux autres. Sans `acl`, l'ACL par défaut de la config
+       * s'applique (public-read par défaut), jamais celle d'un appel précédent.
+       */ setOptions (bucket, acl) {
+                targetStorage.enterWith({
+                    bucket: bucket || config.params.Bucket,
+                    acl: acl || config.params.ACL
+                });
             }
         };
     }
